@@ -9,6 +9,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Tuple
 
 from subscription_plan import count_subscription_tags
+from accepted_candidates_report import build_accepted_candidates_report
 
 SCRIPT_DIR = os.path.dirname(__file__)
 ROOT_DIR = os.path.abspath(os.path.join(SCRIPT_DIR, ".."))
@@ -459,6 +460,31 @@ def collect_seen_ids(
                             continue
                     seen.add(canonical_paper_id(pid))
     return seen
+
+
+def save_accepted_candidates_inventory(
+    papers: List[Dict[str, Any]],
+    scored_papers: List[Dict[str, Any]],
+    results_by_mode: Dict[str, Dict[str, Any]],
+    acceptance_mode: str,
+    output_dir: str,
+) -> None:
+    """Persist compact acceptance audit outside the cleaned rank/raw dirs."""
+    report = build_accepted_candidates_report(
+        papers, scored_papers, results_by_mode,
+        run_date=TODAY_STR,
+        acceptance_mode=acceptance_mode,
+        canonical_paper_id=canonical_paper_id,
+    )
+    # GitHub Actions commits docs/ plus archive/*/recommend/, preserving both.
+    destinations = [
+        os.path.join(output_dir, "accepted_candidates.json"),
+        os.path.join(ROOT_DIR, "docs", TODAY_STR, "accepted_candidates.json"),
+    ]
+    for destination in destinations:
+        save_json(report, destination)
+    log(f"[ACCEPTANCE] checked_author_claims={report['count']} "
+        f"scored={report['scored_count']} recommended={report['recommended_count']}")
 
 
 def parse_score(value: Any) -> float:
@@ -1157,16 +1183,19 @@ def main() -> None:
             log("[INFO] carryover-only=true：将忽略输入文件，仅使用 carryover 作为候选集。")
             papers = []
             llm_ranked = []
+            acceptance_mode = os.getenv("DPR_ACCEPTANCE_MODE", "all")
         else:
             # 检查输入文件是否存在，如果不存在则只使用 carryover
             if not os.path.exists(input_path):
                 log(f"[INFO] 输入文件不存在：{input_path}（今天没有新论文，将只使用 carryover）")
                 papers = []
                 llm_ranked = []
+                acceptance_mode = os.getenv("DPR_ACCEPTANCE_MODE", "all")
             else:
                 data = load_json(input_path)
                 papers = data.get("papers") or []
                 llm_ranked = data.get("llm_ranked") or []
+                acceptance_mode = str(data.get("acceptance_mode") or os.getenv("DPR_ACCEPTANCE_MODE", "all"))
     finally:
         log_substep("5.1", "加载输入数据", "END")
 
@@ -1233,6 +1262,7 @@ def main() -> None:
     if not candidates:
         log("[INFO] 没有候选论文（新论文=0 且 carryover=0），将写入空推荐结果并更新 carryover。")
         os.makedirs(output_dir, exist_ok=True)
+        empty_results: Dict[str, Dict[str, Any]] = {}
         for mode in modes:
             output_path = os.path.join(output_dir, f"arxiv_papers_{TODAY_STR}.{mode}.json")
             empty = {
@@ -1252,6 +1282,11 @@ def main() -> None:
                 "quick_skim": [],
             }
             save_json(empty, output_path)
+            empty_results[mode] = empty
+
+        save_accepted_candidates_inventory(
+            papers, scored_papers, empty_results, acceptance_mode, output_dir
+        )
 
         if not args.historical_backfill:
             carryover_payload = build_carryover_payload(
@@ -1266,6 +1301,7 @@ def main() -> None:
         return
 
     recommended_ids: set = set()
+    results_by_mode: Dict[str, Dict[str, Any]] = {}
 
     log_substep("5.4", "按模式生成推荐结果", "START")
     for mode in modes:
@@ -1290,6 +1326,7 @@ def main() -> None:
         stats = result.get("stats") or {}
         log(f"[STATS] {json.dumps(stats, ensure_ascii=False)}")
         save_json(result, output_path)
+        results_by_mode[mode] = result
         log(
             f"[INFO] mode={mode} deep={stats.get('deep_selected')} quick={stats.get('quick_selected')} "
             f"cap={stats.get('deep_cap')} target={stats.get('quick_skim_target')}"
@@ -1301,6 +1338,10 @@ def main() -> None:
                 if pid:
                     recommended_ids.add(canonical_paper_id(pid) or pid)
     log_substep("5.4", "按模式生成推荐结果", "END")
+
+    save_accepted_candidates_inventory(
+        papers, scored_papers, results_by_mode, acceptance_mode, output_dir
+    )
 
     log_substep("5.5", "写入 carryover 状态", "START")
     if args.preserve_carryover or args.historical_backfill:
