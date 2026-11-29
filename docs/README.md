@@ -54,11 +54,11 @@
     <strong class="dpr-home-dashboard-count">共 5 篇</strong>
   </div>
   <dl class="dpr-home-dashboard-stats">
-    <div class="dpr-home-dashboard-stat"><dt>累计更新</dt><dd>1 次</dd></div>
+    <div class="dpr-home-dashboard-stat"><dt>累计更新</dt><dd>2 次</dd></div>
     <div class="dpr-home-dashboard-stat"><dt>精读</dt><dd>0</dd></div>
     <div class="dpr-home-dashboard-stat"><dt>速读</dt><dd>5</dd></div>
   </dl>
-  <p class="dpr-home-dashboard-body">最近更新：2026-11-23 09:13:24 UTC<br>状态：成功</p>
+  <p class="dpr-home-dashboard-body">最近更新：2026-11-29 13:33:03 UTC<br>状态：成功</p>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-brief-card">
   <div class="dpr-home-dashboard-header">
@@ -69,7 +69,7 @@
     <strong class="dpr-home-dashboard-count">AI</strong>
   </div>
   <div class="dpr-home-dashboard-body">
-<p>9月1日至20日共速读5篇单细胞扰动预测论文，其中MRFlow、PopPert、CellRFT三篇分别聚焦机制结构化建模、群体联合分布和强化微调，值得重点关注。建议普通读者优先了解MRFlow的机制结构化思路，再结合自身数据判断哪种建模范式更适用。</p>
+<p>2026年9月1日至20日，我们速读了5篇与虚拟细胞扰动预测相关的前沿论文，其中三篇获得9.0分以上高评价，MRFlow更以满分10.0领先。最值得关注的是机制结构化建模和群体级联合分布建模这两个方向：前者注重可解释性，后者注重群体异质性；此外，强化微调也成为新亮点。建议普通读者先从MRFlow的“机制+流匹配”思路入手，再结合CellRFT的微调策略理解单细胞扰动预测的最新进展。</p>
   </div>
 </section>
 <section class="dpr-home-dashboard-card dpr-home-deep-card">
