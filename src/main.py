@@ -515,6 +515,22 @@ def main() -> None:
         help="Run 0.enrich_config_queries.py before pipeline.",
     )
     parser.add_argument(
+        "--embedding-provider",
+        choices=("remote", "ollama"),
+        default=os.getenv("DPR_EMBED_PROVIDER", "remote"),
+        help="Embedding backend. Default remote BGE-small; Ollama uses local HTTP /api/embed.",
+    )
+    parser.add_argument(
+        "--embedding-model",
+        default=os.getenv("DPR_EMBED_MODEL", ""),
+        help="Optional model name; Ollama defaults to ollama/bge-m3:latest.",
+    )
+    parser.add_argument(
+        "--ollama-url",
+        default=os.getenv("DPR_OLLAMA_URL", "http://localhost:11434"),
+        help="Ollama base URL reachable by the Python runner (not your browser).",
+    )
+    parser.add_argument(
         "--embedding-device",
         default="cpu",
         help="Device for embedding retrieval (default: cpu).",
@@ -522,7 +538,7 @@ def main() -> None:
     parser.add_argument(
         "--embedding-batch-size",
         type=int,
-        default=8,
+        default=None,
         help="Batch size for embedding retrieval (default: 8).",
     )
     parser.add_argument(
@@ -589,6 +605,20 @@ def main() -> None:
         help="强制执行 Step 1（全量数据拉取），即使 Supabase 已启用。",
     )
     args = parser.parse_args()
+    if args.embedding_batch_size is None:
+        args.embedding_batch_size = 16 if args.embedding_provider == "ollama" else 8
+    if args.embedding_batch_size < 1:
+        parser.error("--embedding-batch-size must be >= 1")
+    if args.embedding_provider == "ollama":
+        model = args.embedding_model or "ollama/bge-m3:latest"
+        if not model.lower().startswith("ollama/"):
+            parser.error("Ollama model must be prefixed with ollama/ for separate embedding caches")
+        os.environ["DPR_EMBED_PROVIDER"] = "ollama"
+        os.environ["DPR_EMBED_MODEL"] = model
+        os.environ["DPR_OLLAMA_URL"] = args.ollama_url
+        print(f"[INFO] Ollama embedding selected: {model} at {args.ollama_url}", flush=True)
+    elif args.embedding_model:
+        os.environ["DPR_EMBED_MODEL"] = args.embedding_model
     os.environ["DPR_ACCEPTANCE_MODE"] = args.acceptance_mode
     if args.fetch_days is not None and not 1 <= args.fetch_days <= 365:
         parser.error('--fetch-days 必须在 1–365 天之间')
@@ -693,11 +723,11 @@ def main() -> None:
     if args.skip_fetch is None:
         # Time shards require a local raw pool, even if Supabase would
         # ordinarily skip ingestion. Explicit --skip-fetch is still rejected.
-        skip_fetch = False if args.time_shard_retrieval else should_skip_fetch()
+        skip_fetch = False if (args.time_shard_retrieval or args.embedding_provider == "ollama") else should_skip_fetch()
     else:
         skip_fetch = args.skip_fetch
-    if args.time_shard_retrieval and skip_fetch:
-        parser.error('--time-shard-retrieval cannot be combined with --skip-fetch')
+    if (args.time_shard_retrieval or args.embedding_provider == "ollama") and skip_fetch:
+        parser.error("Ollama and time-sharded retrieval require a local raw-paper fetch; remove --skip-fetch")
 
     if skip_fetch:
         print(
@@ -796,7 +826,8 @@ def main() -> None:
             print("[SHARDS] <=10-day window: no split needed; normal retrieval path", flush=True)
         run_step(
             "Step 2.1 - BM25",
-            [python, os.path.join(SRC_DIR, "2.1.retrieval_papers_bm25.py")],
+            [python, os.path.join(SRC_DIR, "2.1.retrieval_papers_bm25.py"),
+             *(["--disable-supabase-bm25"] if args.embedding_provider == "ollama" else [])],
         )
         if trace_ids:
             print_trace_retrieval("BM25", bm25_path, trace_ids)
@@ -809,6 +840,7 @@ def main() -> None:
                 str(args.embedding_device),
                 "--batch-size",
                 str(args.embedding_batch_size),
+                *(["--disable-supabase-vector"] if args.embedding_provider == "ollama" else []),
             ],
         )
         if trace_ids:

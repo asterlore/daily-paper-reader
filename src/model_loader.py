@@ -44,6 +44,123 @@ def is_local_embedding_fallback_enabled() -> bool:
   return value in {"1", "true", "yes", "y", "on"}
 
 
+
+class OllamaSentenceTransformer:
+  """Ollama /api/embed adapter exposing the SentenceTransformer.encode subset.
+
+  Explicit opt-in only. The model id is namespaced for cache isolation and
+  Ollama BGE-M3 receives raw queries (no E5 query prefix).
+  """
+
+  is_remote = True  # HTTP endpoint; no local torch/sentence-transformers needed.
+  query_prefix = ""
+  max_seq_length = None
+
+  def __init__(
+    self,
+    model_name: str = "ollama/bge-m3:latest",
+    endpoint: str = "http://localhost:11434",
+    timeout: int = 180,
+    max_text_chars: int = _DEFAULT_REMOTE_MAX_TEXT_CHARS,
+    keep_alive: str = "10m",
+    log: Callable[[str], None] = _log_default,
+  ):
+    tag = str(model_name or "").strip()
+    if tag.lower().startswith("ollama/"):
+      tag = tag.split("/", 1)[1]
+    if not tag:
+      raise ValueError("Ollama embedding model is empty")
+    self.ollama_model = tag
+    self.model_name = "ollama/" + tag
+    base = str(endpoint or "").strip().rstrip("/")
+    if not base.startswith(("http://", "https://")):
+      raise ValueError("DPR_OLLAMA_URL must be an HTTP(S) URL")
+    if base.endswith("/api/embed"):
+      self.endpoint = base
+    elif base.endswith("/api"):
+      self.endpoint = base + "/embed"
+    else:
+      self.endpoint = base + "/api/embed"
+    self.timeout = max(int(timeout), 1)
+    self.max_text_chars = max(int(max_text_chars), 1)
+    self.keep_alive = str(keep_alive or "10m")
+    self._log = log
+
+  def encode(
+    self,
+    texts,
+    convert_to_numpy: bool = True,
+    normalize_embeddings: bool = True,
+    batch_size: int = 16,
+    show_progress_bar: bool = False,
+    **kwargs,
+  ):
+    del show_progress_bar, kwargs
+    if isinstance(texts, str):
+      texts = [texts]
+    else:
+      texts = list(texts)
+    if not texts:
+      empty = np.zeros((0, 0), dtype=np.float32)
+      return empty if convert_to_numpy else empty.tolist()
+    prepared = []
+    for idx, text in enumerate(texts):
+      if not isinstance(text, str):
+        raise TypeError(f"Ollama embedding text {idx} must be a string")
+      cleaned = " ".join(text.split())
+      # DPR historically formats documents for E5 as "passage: Title: ...".
+      # BGE-M3 is not E5; strip only this synthetic wrapper here.
+      if cleaned.startswith("passage: "):
+        cleaned = cleaned[len("passage: "):]
+      if not cleaned:
+        raise ValueError(f"Ollama embedding text {idx} is empty")
+      prepared.append(cleaned[:self.max_text_chars])
+
+    outputs = []
+    expected_dim = None
+    step = max(int(batch_size or 16), 1)
+    for start in range(0, len(prepared), step):
+      chunk = prepared[start:start + step]
+      try:
+        response = requests.post(
+          self.endpoint,
+          json={
+            "model": self.ollama_model,
+            "input": chunk,
+            "truncate": True,
+            "keep_alive": self.keep_alive,
+          },
+          timeout=self.timeout,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        arr = np.asarray(payload.get("embeddings"), dtype=np.float32)
+      except Exception as exc:
+        raise RuntimeError(
+          f"Ollama embedding request failed ({self.endpoint}, model={self.ollama_model}): {exc}. "
+          "Check 'ollama ps' and ensure Ollama is running and reachable."
+        ) from exc
+      if arr.ndim != 2 or arr.shape[0] != len(chunk) or arr.shape[1] <= 0:
+        raise RuntimeError(
+          f"Invalid Ollama embedding shape {arr.shape}, expected ({len(chunk)}, dim)"
+        )
+      if not np.isfinite(arr).all():
+        raise RuntimeError("Ollama returned non-finite embeddings")
+      if expected_dim is None:
+        expected_dim = arr.shape[1]
+      elif expected_dim != arr.shape[1]:
+        raise RuntimeError("Ollama embedding dimensions changed between batches")
+      if normalize_embeddings:
+        norms = np.linalg.norm(arr, axis=1, keepdims=True)
+        if (norms <= 1e-12).any():
+          raise RuntimeError("Ollama returned zero-length embeddings")
+        arr = arr / norms
+      outputs.append(arr)
+
+    merged = np.vstack(outputs)
+    return merged if convert_to_numpy else merged.tolist()
+
+
 class RemoteSentenceTransformer:
   """兼容 SentenceTransformer.encode 接口的远程 embedding 包装器。"""
 
@@ -387,6 +504,20 @@ def load_sentence_transformer(
     ("modelscope", MODELSCOPE_ENDPOINT),
   ),
 ):
+  # Explicit Ollama choice overrides the remote BGE-small default. It is
+  # not automatically selected on GitHub Actions or during scheduled runs.
+  if str(model_name or "").lower().startswith("ollama/") or (
+    str(os.getenv("DPR_EMBED_PROVIDER") or "").strip().lower() == "ollama"
+  ):
+    endpoint = os.getenv("DPR_OLLAMA_URL") or "http://localhost:11434"
+    log(f"[INFO] Using Ollama embedding: model={model_name} url={endpoint}")
+    return OllamaSentenceTransformer(
+      model_name=model_name,
+      endpoint=endpoint,
+      timeout=int(os.getenv("DPR_OLLAMA_TIMEOUT", "180")),
+      max_text_chars=int(os.getenv("DPR_OLLAMA_MAX_TEXT_CHARS", str(_DEFAULT_REMOTE_MAX_TEXT_CHARS))),
+      log=log,
+    )
   remote_endpoint = _DEFAULT_REMOTE_EMBED_ENDPOINT
   remote_api_key = _DEFAULT_REMOTE_EMBED_API_KEY
   if remote_models_required() and (not allow_remote or not remote_endpoint):

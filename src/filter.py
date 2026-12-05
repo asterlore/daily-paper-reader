@@ -108,13 +108,16 @@ def encode_queries(
   这里为 E5 系列显式添加 query 前缀：
   query: <用户查询>
   """
+  # BGE-M3 via Ollama uses the native text for both query and document.
+  # Preserve the historical E5-style prefix for the existing remote backend.
+  query_prefix = getattr(model, "query_prefix", E5_QUERY_PREFIX)
   decorated: List[str] = []
   for t in texts:
     t = (t or "").strip()
     if not t:
       decorated.append("")
     else:
-      decorated.append(f"{E5_QUERY_PREFIX}{t}")
+      decorated.append(f"{query_prefix}{t}")
 
   _set_max_seq_length(model, max_length)
 
@@ -210,7 +213,7 @@ class EmbeddingCoarseFilter:
     self.batch_size = batch_size
     self.max_length = max_length
 
-    remote_mode = is_remote_embedding_enabled()
+    remote_mode = is_remote_embedding_enabled() or str(model_name or "").lower().startswith("ollama/") or str(os.getenv("DPR_EMBED_PROVIDER") or "").lower() == "ollama"
     if device is None:
       if remote_mode:
         self.device = "remote"

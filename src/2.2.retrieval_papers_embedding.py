@@ -372,6 +372,10 @@ def hydrate_query_embeddings_from_config(
     q_text = str(q.get("query_text") or "").strip()
     if not q_text:
       continue
+    # Ollama's BGE-M3 must never adopt old model vectors even if a legacy
+    # cache entry omitted the model name. Always encode query + papers alike.
+    if str(model_name or "").lower().startswith("ollama/"):
+      q.pop(EMBEDDING_CACHE_FIELD, None)
     cache_hash = build_query_embedding_hash(model_name, q_text)
     prefixed_text = build_prefixed_query_text(q_text)
     q["query_embedding_hash"] = cache_hash
@@ -425,6 +429,11 @@ def hydrate_query_embeddings_from_config(
     q["query_embedding"] = prepared_vectors[cache_hash]
     q[EMBEDDING_CACHE_FIELD] = dict(payload) if isinstance(payload, dict) else None
     current_entry = q.get(EMBEDDING_CACHE_FIELD) if isinstance(q.get(EMBEDDING_CACHE_FIELD), dict) else {}
+    # Do not replace the repository's existing 384-dim BGE-small cache
+    # with experimental 1024-dim Ollama vectors. Recompute local query
+    # vectors each run; keep both paper/query embeddings in one model space.
+    if str(model_name or "").lower().startswith("ollama/"):
+      continue
     target = _ensure_query_cache_target(config, q.get("cache_ref") or {}, q)
     if target is None:
       continue
@@ -1184,7 +1193,7 @@ def main() -> None:
   parser.add_argument(
     "--model",
     type=str,
-    default="BAAI/bge-small-en-v1.5",
+    default=os.getenv("DPR_EMBED_MODEL") or ("ollama/bge-m3:latest" if os.getenv("DPR_EMBED_PROVIDER", "").lower() == "ollama" else "BAAI/bge-small-en-v1.5"),
     help="用于向量检索的 sentence-transformers 模型名称（默认 BAAI/bge-small-en-v1.5）",
   )
   parser.add_argument(
@@ -1213,6 +1222,14 @@ def main() -> None:
 
   args = parser.parse_args()
 
+  if os.getenv("DPR_EMBED_PROVIDER", "").lower() == "ollama" and not str(args.model).lower().startswith("ollama/"):
+    parser.error("Ollama provider requires --model ollama/<model-name> to prevent cache mixing")
+  using_ollama = str(args.model).lower().startswith("ollama/")
+  if using_ollama:
+    # Supabase vector RPC uses the old 384-dimensional model: never send
+    # 1024-dimensional Ollama vectors into that index.
+    args.disable_supabase_vector = True
+    log(f"[INFO] Ollama embedding activated: model={args.model}; forcing local raw-paper recall")
   config = load_config()
   pipeline_inputs = build_pipeline_inputs(config)
   supabase_conf = get_supabase_read_config(config)
@@ -1234,7 +1251,8 @@ def main() -> None:
     log("[ERROR] 未能从订阅配置中解析到 Embedding 查询，退出。")
     return
 
-  multi_source_backend = resolve_multi_source_vector_backend(config, queries) if multi_source_rpc_enabled() else None
+  multi_source_backend = (resolve_multi_source_vector_backend(config, queries)
+                          if multi_source_rpc_enabled() and not using_ollama else None)
 
   # 使用 EmbeddingCoarseFilter 类进行粗筛（模型只加载一次）
   coarse_filter = None
@@ -1457,7 +1475,10 @@ def main() -> None:
 
         filter_inst = get_filter()
         filter_inst.top_k = dynamic_top_k
-        paper_embeddings = try_use_precomputed_embeddings(papers, expected_model=args.model)
+        # Unknown/unlabeled source vectors may be 384-dim BGE-small. Ignore
+        # all precomputed vectors in Ollama mode to avoid mixing spaces.
+        paper_embeddings = (None if using_ollama
+                            else try_use_precomputed_embeddings(papers, expected_model=args.model))
         if paper_embeddings is not None:
           group_start(f"Step 2.2 - use precomputed embeddings ({os.path.basename(input_path)})")
           log(
