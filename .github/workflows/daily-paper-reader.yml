@@ -28,6 +28,11 @@ on:
         type: boolean
         required: false
         default: false
+      ollama_tailscale:
+        description: "使用本机 Ollama BGE-M3（Tailscale 私有连接；仅手动运行 1–30 天；未连接成功则回退远程 Embedding）"
+        type: boolean
+        required: false
+        default: false
       acceptance_mode:
         description: "录用状态检测：all（默认，全部评审；已录用/发表且 DPR≥7 分额外推荐）或 accepted_only（仅评审有作者声明的论文）"
         required: false
@@ -145,6 +150,82 @@ jobs:
               output.write(f'historical={str(historical).lower()}\n')
           PY
 
+      - name: Validate optional Ollama settings
+        if: github.event_name == 'workflow_dispatch' && inputs.ollama_tailscale
+        env:
+          OLLAMA_TAILSCALE_URL: ${{ vars.DPR_OLLAMA_TAILSCALE_URL }}
+          TS_OAUTH_CLIENT_ID: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          TS_OAUTH_SECRET: ${{ secrets.TS_OAUTH_SECRET }}
+          REQUESTED_DAYS: ${{ steps.window.outputs.days }}
+        run: |
+          python - <<'PY'
+          import os
+          from urllib.parse import urlsplit
+          days = int(os.environ.get("REQUESTED_DAYS") or "10")
+          if days > 30:
+              raise SystemExit("Ollama over Tailscale supports only 1-30 day retrieval, not long-range review")
+          url = os.environ.get("OLLAMA_TAILSCALE_URL", "").strip()
+          parts = urlsplit(url)
+          if (parts.scheme != "https" or not (parts.hostname or "").endswith(".ts.net")
+                  or parts.port not in (None, 443) or parts.username or parts.password
+                  or parts.path not in ("", "/") or parts.query or parts.fragment):
+              raise SystemExit("Set repository variable DPR_OLLAMA_TAILSCALE_URL to your Tailscale Serve HTTPS origin (https://<machine>.<tailnet>.ts.net)")
+          if not os.environ.get("TS_OAUTH_CLIENT_ID") or not os.environ.get("TS_OAUTH_SECRET"):
+              raise SystemExit("Missing GitHub Actions secrets TS_OAUTH_CLIENT_ID / TS_OAUTH_SECRET")
+          print("[INFO] Ollama private-network URL and credentials are configured")
+          PY
+
+      - name: Connect to Tailscale (optional Ollama)
+        id: tailscale
+        if: github.event_name == 'workflow_dispatch' && inputs.ollama_tailscale
+        continue-on-error: true
+        uses: tailscale/github-action@v4
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:dpr-ci
+
+      - name: Probe Ollama before selecting embedding backend
+        id: ollama_probe
+        if: github.event_name == 'workflow_dispatch' && inputs.ollama_tailscale && steps.tailscale.outcome == 'success'
+        continue-on-error: true
+        env:
+          OLLAMA_TAILSCALE_URL: ${{ vars.DPR_OLLAMA_TAILSCALE_URL }}
+        run: |
+          python - <<'PY'
+          import os
+          import requests
+          origin = os.environ["OLLAMA_TAILSCALE_URL"].rstrip("/")
+          response = requests.post(
+              origin + "/api/embed",
+              json={"model": "bge-m3:latest", "input": ["DPR Ollama GPU preflight"]},
+              timeout=45,
+          )
+          response.raise_for_status()
+          embeddings = response.json().get("embeddings")
+          if not isinstance(embeddings, list) or len(embeddings) != 1 or len(embeddings[0]) != 1024:
+              raise SystemExit("Ollama probe returned unexpected embedding dimensions")
+          print("[INFO] Private Ollama is reachable; BGE-M3 returned 1024 dimensions")
+          PY
+
+      - name: Choose embedding backend for this run
+        id: embedding
+        env:
+          REQUESTED_OLLAMA: ${{ github.event_name == 'workflow_dispatch' && inputs.ollama_tailscale }}
+          TAILSCALE_OUTCOME: ${{ steps.tailscale.outcome }}
+          PROBE_OUTCOME: ${{ steps.ollama_probe.outcome }}
+        run: |
+          if [ "$REQUESTED_OLLAMA" = "true" ] && [ "$TAILSCALE_OUTCOME" = "success" ] && [ "$PROBE_OUTCOME" = "success" ]; then
+            echo "provider=ollama" >> "$GITHUB_OUTPUT"
+            echo "[INFO] Using private Ollama BGE-M3 for this entire run"
+          else
+            echo "provider=remote" >> "$GITHUB_OUTPUT"
+            if [ "$REQUESTED_OLLAMA" = "true" ]; then
+              echo "::warning::Tailscale/Ollama unavailable; selecting remote BGE-small before retrieval starts"
+            fi
+            echo "[INFO] Using existing remote BGE-small embedding service"
+          fi
+
       - name: Cache Python deps
         uses: actions/cache@v5
         with:
@@ -197,6 +278,8 @@ jobs:
           ACCEPTANCE_MODE="${{ github.event.inputs.acceptance_mode }}"
           PROFILE_TAG="${{ github.event.inputs.profile_tag }}"
           RERANKER_PROFILE_INPUT="${{ github.event.inputs.reranker_profile }}"
+          EMBEDDING_PROVIDER="${{ steps.embedding.outputs.provider }}"
+          OLLAMA_PRIVATE_URL="${{ vars.DPR_OLLAMA_TAILSCALE_URL }}"
           if [ -n "$RERANKER_PROFILE_INPUT" ]; then
             export RERANK_PROFILE="$RERANKER_PROFILE_INPUT"
           fi
@@ -227,7 +310,15 @@ jobs:
           if [ -n "$PROFILE_TAG" ]; then
             ARGS+=(--profile-tag "$PROFILE_TAG")
           fi
-          python src/main.py "${ARGS[@]}" --embedding-device cpu --embedding-batch-size 8
+          if [ "$EMBEDDING_PROVIDER" = "ollama" ]; then
+            # Set the backend once, BEFORE Step 1 / query encoding. Never mix
+            # BGE-small's 384-dim cache with Ollama BGE-M3's 1024-dim vectors.
+            ARGS+=(--embedding-provider ollama --embedding-model ollama/bge-m3:latest --ollama-url "$OLLAMA_PRIVATE_URL")
+            EMBEDDING_BATCH_SIZE=16
+          else
+            EMBEDDING_BATCH_SIZE=8
+          fi
+          python src/main.py "${ARGS[@]}" --embedding-device cpu --embedding-batch-size "$EMBEDDING_BATCH_SIZE"
 
           # 让前端可以在不配置 GitHub Token 的情况下直接读取配置（只读快照）
           cp -f config.yaml docs/config.yaml
