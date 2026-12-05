@@ -691,10 +691,13 @@ def main() -> None:
 
     # 判断是否跳过 Step 1（全量数据拉取）
     if args.skip_fetch is None:
-        # 自动检测：Supabase 已完全接管检索时跳过
-        skip_fetch = should_skip_fetch()
+        # Time shards require a local raw pool, even if Supabase would
+        # ordinarily skip ingestion. Explicit --skip-fetch is still rejected.
+        skip_fetch = False if args.time_shard_retrieval else should_skip_fetch()
     else:
         skip_fetch = args.skip_fetch
+    if args.time_shard_retrieval and skip_fetch:
+        parser.error('--time-shard-retrieval cannot be combined with --skip-fetch')
 
     if skip_fetch:
         print(
@@ -728,11 +731,14 @@ def main() -> None:
         # Explicit historical dates take precedence. For rolling windows, use
         # UTC calendar dates and partition the single already-fetched raw pool.
         if historical_range:
-            shard_start, shard_end = start_day, end_day
+            shard_start = datetime.strptime(args.start_date, "%Y-%m-%d").date()
+            shard_end = datetime.strptime(args.end_date, "%Y-%m-%d").date()
         else:
             shard_end = datetime.now(timezone.utc).date()
             shard_start = shard_end - timedelta(days=args.fetch_days - 1)
-        shards_root = Path(archive_dir) / "time_shards"
+        # Keep every intermediate under rank/ so the existing GitHub
+        # Actions cleanup removes them instead of committing huge raw pools.
+        shards_root = Path(archive_dir) / "rank" / "time_shards"
         shards = partition_raw_papers(
             raw_path, start=shard_start, end=shard_end,
             shard_root=shards_root, days=10,
