@@ -87,6 +87,20 @@ $env:DEEPSEEK_API_KEY = "这里填写你自己已有的 API Key"
 
 也可以将 KEY=VALUE 保存到仓库根目录的本地 `.env`；启动脚本只读取它，不执行其中的 PowerShell/Bash 表达式，不会覆盖当前终端已有的环境变量。**`.env` 已被 Git 忽略，请勿把任何真实 API Key 提交到仓库或截图。**
 
+为减少论文筛选和日报摘要的推理 Token，**DeepSeek 默认关闭思考模式**。当前官方 Flash 模型名称为 `deepseek-flash`，不要再使用旧的 `deepseek-chat` 别名。建议在仓库根目录 `.env` 中设置：
+
+~~~dotenv
+DEEPSEEK_API_KEY=在本机填写你的真实API_Key
+DEEPSEEK_BASE_URL=https://api.deepseek.com
+DEEPSEEK_MODEL=deepseek-flash
+DEEPSEEK_FILTER_MODEL=deepseek-flash
+SUMMARY_MODEL=deepseek-flash
+DPR_DEEPSEEK_THINKING=disabled
+DPR_ARXIV_CATEGORIES=cs.AI,cs.LG,q-bio.GN,q-bio.MN,q-bio.QM
+~~~
+
+`DPR_DEEPSEEK_THINKING=disabled` 会向 DeepSeek Chat Completions 发送 `{"thinking":{"type":"disabled"}}`。如需开启思考，可明确改成 `enabled`。
+
 如 Reranker 需要特定云端配置，继续使用你之前 GitHub Actions 中相应服务的远程 Key / Base URL 环境变量。GitHub 仓库 Secrets 不会自动复制到本机。
 
 ## 结果与发布
