@@ -372,6 +372,10 @@ def hydrate_query_embeddings_from_config(
     q_text = str(q.get("query_text") or "").strip()
     if not q_text:
       continue
+    # Ollama's BGE-M3 must never adopt old model vectors even if a legacy
+    # cache entry omitted the model name. Always encode query + papers alike.
+    if str(model_name or "").lower().startswith("ollama/"):
+      q.pop(EMBEDDING_CACHE_FIELD, None)
     cache_hash = build_query_embedding_hash(model_name, q_text)
     prefixed_text = build_prefixed_query_text(q_text)
     q["query_embedding_hash"] = cache_hash
@@ -1247,7 +1251,8 @@ def main() -> None:
     log("[ERROR] 未能从订阅配置中解析到 Embedding 查询，退出。")
     return
 
-  multi_source_backend = resolve_multi_source_vector_backend(config, queries) if multi_source_rpc_enabled() else None
+  multi_source_backend = (resolve_multi_source_vector_backend(config, queries)
+                          if multi_source_rpc_enabled() and not using_ollama else None)
 
   # 使用 EmbeddingCoarseFilter 类进行粗筛（模型只加载一次）
   coarse_filter = None
@@ -1470,7 +1475,10 @@ def main() -> None:
 
         filter_inst = get_filter()
         filter_inst.top_k = dynamic_top_k
-        paper_embeddings = try_use_precomputed_embeddings(papers, expected_model=args.model)
+        # Unknown/unlabeled source vectors may be 384-dim BGE-small. Ignore
+        # all precomputed vectors in Ollama mode to avoid mixing spaces.
+        paper_embeddings = (None if using_ollama
+                            else try_use_precomputed_embeddings(papers, expected_model=args.model))
         if paper_embeddings is not None:
           group_start(f"Step 2.2 - use precomputed embeddings ({os.path.basename(input_path)})")
           log(
