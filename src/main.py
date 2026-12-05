@@ -538,7 +538,7 @@ def main() -> None:
     parser.add_argument(
         "--embedding-batch-size",
         type=int,
-        default=8,
+        default=None,
         help="Batch size for embedding retrieval (default: 8).",
     )
     parser.add_argument(
@@ -605,6 +605,10 @@ def main() -> None:
         help="强制执行 Step 1（全量数据拉取），即使 Supabase 已启用。",
     )
     args = parser.parse_args()
+    if args.embedding_batch_size is None:
+        args.embedding_batch_size = 16 if args.embedding_provider == "ollama" else 8
+    if args.embedding_batch_size < 1:
+        parser.error("--embedding-batch-size must be >= 1")
     if args.embedding_provider == "ollama":
         model = args.embedding_model or "ollama/bge-m3:latest"
         if not model.lower().startswith("ollama/"):
