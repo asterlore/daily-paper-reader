@@ -33,6 +33,53 @@ def shard_token(start: date, end: date) -> str:
     return f"{start:%Y%m%d}-{end:%Y%m%d}"
 
 
+def partition_raw_papers(
+    raw_path: str | Path,
+    *,
+    start: date,
+    end: date,
+    shard_root: str | Path,
+    days: int = 10,
+) -> List[Tuple[date, date, Path, int]]:
+    """Partition the single fetched raw pool by UTC publication date."""
+    with Path(raw_path).open("r", encoding="utf-8") as f:
+        raw = json.load(f)
+    if not isinstance(raw, list):
+        raise ValueError("raw arXiv fetch output must be a paper list")
+    windows = split_date_windows(start, end, days)
+    buckets: List[List[Dict[str, Any]]] = [[] for _ in windows]
+    unknown = 0
+    out_of_range = 0
+    for paper in raw:
+        if not isinstance(paper, dict):
+            continue
+        stamp = str(paper.get("published") or "").strip()[:10]
+        try:
+            published = date.fromisoformat(stamp)
+        except ValueError:
+            published = None
+        if published is None:
+            unknown += 1
+            index = len(windows) - 1
+        elif published < start or published > end:
+            out_of_range += 1
+            index = 0 if published < start else len(windows) - 1
+        else:
+            index = (published - start).days // days
+        buckets[index].append(paper)
+
+    results = []
+    for (first, last), rows in zip(windows, buckets):
+        token = shard_token(first, last)
+        output = Path(shard_root) / token / "raw" / f"arxiv_papers_{token}.json"
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
+        results.append((first, last, output, len(rows)))
+    if unknown or out_of_range:
+        print(f"[SHARDS] published-date fallbacks: missing={unknown}, outside_range={out_of_range}", flush=True)
+    return results
+
+
 def _canonical_id(value: str) -> str:
     return _VERSION_RE.sub("", str(value or "").strip())
 
@@ -94,7 +141,8 @@ def merge_ranked_shards(
     queries: Dict[Tuple[str, str, str, str], Dict[str, Any]] = {}
     global_ids: Dict[str, None] = {}
     statistics = []
-    for start, end, payload in payloads:
+    # Load metadata from all shards before resolving version aliases.
+    for _, _, payload in payloads:
         for item in payload.get("papers") or []:
             pid = str(item.get("id") or "").strip()
             if not pid:
@@ -117,6 +165,7 @@ def merge_ranked_shards(
                         if field not in ("id", "tags") and not existing.get(field) and value:
                             existing[field] = value
 
+    for start, end, payload in payloads:
         for pid in payload.get("global_candidate_ids") or []:
             global_ids[resolve_id(pid)] = None
 
