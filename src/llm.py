@@ -777,6 +777,13 @@ class LLMClient:
 class DeepSeekClient(LLMClient):
     def __init__(self, api_key: str, model: str, base_url: str = DEFAULT_DEEPSEEK_BASE_URL):
         super().__init__(api_key=api_key, model=model, base_url=base_url)
+        # DPR uses DeepSeek primarily for short relevance scoring and report
+        # summaries; avoid paying for reasoning tokens unless opted in.
+        # The modern DeepSeek API defaults to thinking when omitted, so
+        # explicitly send the mode in every DeepSeek Chat Completion request.
+        requested = str(os.getenv("DPR_DEEPSEEK_THINKING", "disabled")).strip().lower()
+        enabled = requested in {"enabled", "true", "1", "yes", "on"}
+        self.kwargs["thinking"] = {"type": "enabled" if enabled else "disabled"}
 
 
 def parse_provider_model(model_str: str) -> Tuple[str, str]:
