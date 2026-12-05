@@ -193,16 +193,23 @@ jobs:
           OLLAMA_TAILSCALE_URL: ${{ vars.DPR_OLLAMA_TAILSCALE_URL }}
         run: |
           python - <<'PY'
+          import json
           import os
-          import requests
+          from urllib.request import Request, urlopen
           origin = os.environ["OLLAMA_TAILSCALE_URL"].rstrip("/")
-          response = requests.post(
+          data = json.dumps({
+              "model": "bge-m3:latest",
+              "input": ["DPR Ollama GPU preflight"],
+              "keep_alive": "10m",
+          }).encode("utf-8")
+          request = Request(
               origin + "/api/embed",
-              json={"model": "bge-m3:latest", "input": ["DPR Ollama GPU preflight"]},
-              timeout=45,
+              data=data,
+              headers={"Content-Type": "application/json"},
+              method="POST",
           )
-          response.raise_for_status()
-          embeddings = response.json().get("embeddings")
+          with urlopen(request, timeout=45) as response:
+              embeddings = json.load(response).get("embeddings")
           if not isinstance(embeddings, list) or len(embeddings) != 1 or len(embeddings[0]) != 1024:
               raise SystemExit("Ollama probe returned unexpected embedding dimensions")
           print("[INFO] Private Ollama is reachable; BGE-M3 returned 1024 dimensions")
