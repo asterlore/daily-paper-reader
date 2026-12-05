@@ -59,3 +59,7 @@ py src/main.py --start-date 2026-09-01 --end-date 2026-09-30 --time-shard-retrie
 - A GitHub-hosted Actions runner cannot access your Windows localhost. Use local Python or configure a self-hosted runner separately.
 - Keep Ollama bound to local interfaces; do not expose port 11434 publicly without suitable access control.
 - For WSL + Windows Ollama, verify connectivity to Windows Ollama from WSL before running; localhost reachability depends on WSL networking configuration.
+
+## GitHub-hosted Actions with your Windows Ollama
+
+You can also keep `ubuntu-latest` and enable the private `ollama_tailscale` workflow-dispatch checkbox to route only Embedding through your PC. See [Tailscale + Windows Ollama setup](tailscale-ollama-actions.md). This is opt-in and needs Tailscale OAuth credentials and a Serve HTTPS origin.
