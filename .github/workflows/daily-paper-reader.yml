@@ -151,7 +151,9 @@ jobs:
           PY
 
       - name: Validate optional Ollama settings
+        id: ollama_config
         if: github.event_name == 'workflow_dispatch' && inputs.ollama_tailscale
+        continue-on-error: true
         env:
           OLLAMA_TAILSCALE_URL: ${{ vars.DPR_OLLAMA_TAILSCALE_URL }}
           TS_OAUTH_CLIENT_ID: ${{ secrets.TS_OAUTH_CLIENT_ID }}
@@ -177,7 +179,7 @@ jobs:
 
       - name: Connect to Tailscale (optional Ollama)
         id: tailscale
-        if: github.event_name == 'workflow_dispatch' && inputs.ollama_tailscale
+        if: github.event_name == 'workflow_dispatch' && inputs.ollama_tailscale && steps.ollama_config.outcome == 'success'
         continue-on-error: true
         uses: tailscale/github-action@v4
         with:
@@ -219,16 +221,17 @@ jobs:
         id: embedding
         env:
           REQUESTED_OLLAMA: ${{ github.event_name == 'workflow_dispatch' && inputs.ollama_tailscale }}
+          CONFIG_OUTCOME: ${{ steps.ollama_config.outcome }}
           TAILSCALE_OUTCOME: ${{ steps.tailscale.outcome }}
           PROBE_OUTCOME: ${{ steps.ollama_probe.outcome }}
         run: |
-          if [ "$REQUESTED_OLLAMA" = "true" ] && [ "$TAILSCALE_OUTCOME" = "success" ] && [ "$PROBE_OUTCOME" = "success" ]; then
+          if [ "$REQUESTED_OLLAMA" = "true" ] && [ "$CONFIG_OUTCOME" = "success" ] && [ "$TAILSCALE_OUTCOME" = "success" ] && [ "$PROBE_OUTCOME" = "success" ]; then
             echo "provider=ollama" >> "$GITHUB_OUTPUT"
             echo "[INFO] Using private Ollama BGE-M3 for this entire run"
           else
             echo "provider=remote" >> "$GITHUB_OUTPUT"
             if [ "$REQUESTED_OLLAMA" = "true" ]; then
-              echo "::warning::Tailscale/Ollama unavailable; selecting remote BGE-small before retrieval starts"
+              echo "::warning::Tailscale configuration or Ollama preflight unavailable; selecting remote BGE-small before retrieval starts"
             fi
             echo "[INFO] Using existing remote BGE-small embedding service"
           fi
