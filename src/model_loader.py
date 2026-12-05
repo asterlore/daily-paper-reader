@@ -108,6 +108,10 @@ class OllamaSentenceTransformer:
       if not isinstance(text, str):
         raise TypeError(f"Ollama embedding text {idx} must be a string")
       cleaned = " ".join(text.split())
+      # DPR historically formats documents for E5 as "passage: Title: ...".
+      # BGE-M3 is not E5; strip only this synthetic wrapper here.
+      if cleaned.startswith("passage: "):
+        cleaned = cleaned[len("passage: "):]
       if not cleaned:
         raise ValueError(f"Ollama embedding text {idx} is empty")
       prepared.append(cleaned[:self.max_text_chars])
