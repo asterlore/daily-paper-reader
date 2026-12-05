@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 try:
@@ -552,6 +553,12 @@ def main() -> None:
         help="1–30天：auto/standard/skims；31–365天固定使用独立arXiv专题回溯。",
     )
     parser.add_argument(
+        "--time-shard-retrieval",
+        action="store_true",
+        default=str(os.getenv("DPR_TIME_SHARD_RETRIEVAL") or "").lower() in ("true", "1", "yes"),
+        help="Optional: split 11-30 day arXiv retrieval into independent <=10-day recall+rerank windows; merge before one DeepSeek review.",
+    )
+    parser.add_argument(
         "--acceptance-mode",
         default=os.getenv("DPR_ACCEPTANCE_MODE", "all"),
         choices=("accepted_only", "all"),
@@ -626,6 +633,8 @@ def main() -> None:
     else:
         os.environ.pop("DPR_FILTER_PROFILE_TAG", None)
         os.environ.pop("DPR_INCLUDE_CONFERENCE_ONLY_PROFILES", None)
+    if args.time_shard_retrieval and (args.fetch_days is None or args.fetch_days > 30):
+        parser.error('--time-shard-retrieval only supports 1-30 day arXiv retrieval')
     if args.fetch_days is not None and args.fetch_days > 30:
         if args.skip_fetch is False:
             parser.error('31–365天专题回溯只读取Supabase，不支持 --no-skip-fetch')
@@ -708,37 +717,108 @@ def main() -> None:
         )
     if trace_ids:
         print_trace_retrieval("RAW", raw_path, trace_ids)
-    run_step(
-        "Step 2.1 - BM25",
-        [python, os.path.join(SRC_DIR, "2.1.retrieval_papers_bm25.py")],
-    )
-    if trace_ids:
-        print_trace_retrieval("BM25", bm25_path, trace_ids)
-    run_step(
-        "Step 2.2 - Embedding",
-        [
-            python,
-            os.path.join(SRC_DIR, "2.2.retrieval_papers_embedding.py"),
-            "--device",
-            str(args.embedding_device),
-            "--batch-size",
-            str(args.embedding_batch_size),
-        ],
-    )
-    if trace_ids:
-        print_trace_retrieval("EMBEDDING", embedding_path, trace_ids)
-    run_step(
-        "Step 2.3 - RRF",
-        [python, os.path.join(SRC_DIR, "2.3.retrieval_papers_rrf.py")],
-    )
-    if trace_ids:
-        print_trace_retrieval("RRF", rrf_path, trace_ids)
-    run_step(
-        "Step 3 - Rerank",
-        [python, os.path.join(SRC_DIR, "3.rank_papers.py")],
-    )
-    if trace_ids:
-        print_trace_retrieval("RERANK", rerank_path, trace_ids)
+
+    use_time_shards = bool(args.time_shard_retrieval and args.fetch_days and args.fetch_days > 10)
+    if use_time_shards:
+        if skip_fetch:
+            parser.error('--time-shard-retrieval requires one local arXiv fetch; --skip-fetch is not supported')
+        from time_sharded_retrieval import (
+            partition_raw_papers, merge_ranked_shards, shard_token,
+        )
+        # Explicit historical dates take precedence. For rolling windows, use
+        # UTC calendar dates and partition the single already-fetched raw pool.
+        if historical_range:
+            shard_start, shard_end = start_day, end_day
+        else:
+            shard_end = datetime.now(timezone.utc).date()
+            shard_start = shard_end - timedelta(days=args.fetch_days - 1)
+        shards_root = Path(archive_dir) / "time_shards"
+        shards = partition_raw_papers(
+            raw_path, start=shard_start, end=shard_end,
+            shard_root=shards_root, days=10,
+        )
+        ranked_slices = []
+        for i, (first, last, shard_raw, count) in enumerate(shards, start=1):
+            token = shard_token(first, last)
+            print(f"[SHARDS] {i}/{len(shards)} {first}..{last} papers={count}", flush=True)
+            if not count:
+                continue
+            shard_dir = shards_root / token
+            filtered_dir = shard_dir / "filtered"
+            rank_dir = shard_dir / "rank"
+            shard_bm25 = filtered_dir / f"arxiv_papers_{token}.bm25.json"
+            shard_emb = filtered_dir / f"arxiv_papers_{token}.embedding.json"
+            shard_rrf = filtered_dir / f"arxiv_papers_{token}.json"
+            shard_rank = rank_dir / f"arxiv_papers_{token}.json"
+            run_step(
+                f"Shard {i} Step 2.1 - BM25",
+                [python, os.path.join(SRC_DIR, "2.1.retrieval_papers_bm25.py"),
+                 "--input", str(shard_raw), "--output", str(shard_bm25),
+                 "--disable-supabase-bm25"],
+            )
+            run_step(
+                f"Shard {i} Step 2.2 - Embedding",
+                [python, os.path.join(SRC_DIR, "2.2.retrieval_papers_embedding.py"),
+                 "--input", str(shard_raw), "--output", str(shard_emb),
+                 "--device", str(args.embedding_device),
+                 "--batch-size", str(args.embedding_batch_size),
+                 "--disable-supabase-vector"],
+            )
+            run_step(
+                f"Shard {i} Step 2.3 - RRF",
+                [python, os.path.join(SRC_DIR, "2.3.retrieval_papers_rrf.py"),
+                 "--bm25-input", str(shard_bm25),
+                 "--embedding-input", str(shard_emb),
+                 "--output", str(shard_rrf)],
+            )
+            run_step(
+                f"Shard {i} Step 3 - Rerank",
+                [python, os.path.join(SRC_DIR, "3.rank_papers.py"),
+                 "--input", str(shard_rrf), "--output", str(shard_rank)],
+            )
+            ranked_slices.append((first, last, shard_rank))
+        if not ranked_slices:
+            raise RuntimeError("time-sharded retrieval produced no ranked windows; cannot generate DeepSeek results")
+        merged = merge_ranked_shards(ranked_slices, rerank_path, full_token=run_date_token)
+        print(f"[SHARDS] merged: shards={len(ranked_slices)} "
+              f"papers={len(merged['papers'])} "
+              f"DeepSeek_candidates={merged['time_sharding']['review_candidate_ids']}", flush=True)
+        if trace_ids:
+            print_trace_retrieval("RERANK", rerank_path, trace_ids)
+    else:
+        if args.time_shard_retrieval:
+            print("[SHARDS] <=10-day window: no split needed; normal retrieval path", flush=True)
+        run_step(
+            "Step 2.1 - BM25",
+            [python, os.path.join(SRC_DIR, "2.1.retrieval_papers_bm25.py")],
+        )
+        if trace_ids:
+            print_trace_retrieval("BM25", bm25_path, trace_ids)
+        run_step(
+            "Step 2.2 - Embedding",
+            [
+                python,
+                os.path.join(SRC_DIR, "2.2.retrieval_papers_embedding.py"),
+                "--device",
+                str(args.embedding_device),
+                "--batch-size",
+                str(args.embedding_batch_size),
+            ],
+        )
+        if trace_ids:
+            print_trace_retrieval("EMBEDDING", embedding_path, trace_ids)
+        run_step(
+            "Step 2.3 - RRF",
+            [python, os.path.join(SRC_DIR, "2.3.retrieval_papers_rrf.py")],
+        )
+        if trace_ids:
+            print_trace_retrieval("RRF", rrf_path, trace_ids)
+        run_step(
+            "Step 3 - Rerank",
+            [python, os.path.join(SRC_DIR, "3.rank_papers.py")],
+        )
+        if trace_ids:
+            print_trace_retrieval("RERANK", rerank_path, trace_ids)
     run_step(
         "Step 4 - LLM refine",
         [python, os.path.join(SRC_DIR, "4.llm_refine_papers.py"), "--acceptance-mode", args.acceptance_mode],
