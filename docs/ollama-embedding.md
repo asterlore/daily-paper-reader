@@ -1,5 +1,7 @@
 # Optional Ollama Embedding for DPR
 
+For **Windows one-command full local DPR + Ollama GPU (no Tailscale / no GitHub Runner)**, see [Windows local DPR guide](local-windows-ollama.md).
+
 DPR defaults to the existing remote BGE-small (384-dimensional) embedding service. You can opt into **local Ollama BGE-M3 (1024-dimensional)** without changing the default GitHub Actions workflow.
 
 ## Verify Ollama (Windows PowerShell)
