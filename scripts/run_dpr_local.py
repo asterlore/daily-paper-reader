@@ -49,7 +49,7 @@ def validate_local_url(url: str) -> str:
     address = urlsplit(url.rstrip("/"))
     if (address.scheme != "http" or address.hostname not in {"localhost", "127.0.0.1", "::1"}
             or address.username or address.password or address.query or address.fragment
-            or address.path not in ("", "/") or address.port not in (None, 11434)):
+            or address.path not in ("", "/") or address.port != 11434):
         raise ValueError("Only a local Ollama origin is allowed, e.g. http://localhost:11434")
     return url.rstrip("/")
 
@@ -170,6 +170,7 @@ def main(argv: list[str] | None = None) -> int:
         prior = env.get(name, "")
         parts = ["localhost", "127.0.0.1", "::1"]
         env[name] = ",".join(filter(None, [prior, *parts]))
+    env["PYTHONIOENCODING"] = "utf-8"
     preflight_ollama(args.ollama_url)
     if args.check_only:
         return 0
@@ -191,7 +192,7 @@ def main(argv: list[str] | None = None) -> int:
     with log_path.open("w", encoding="utf-8") as log_file:
         with subprocess.Popen(
             command, cwd=ROOT, env=env, stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT, text=True, errors="replace", bufsize=1,
+            stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", bufsize=1,
         ) as process:
             assert process.stdout is not None
             for line in process.stdout:
